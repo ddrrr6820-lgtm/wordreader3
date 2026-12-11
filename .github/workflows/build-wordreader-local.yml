@@ -145,7 +145,7 @@ jobs:
                 a.removeAttribute('src');a.load();URL.revokeObjectURL(src);
                 if(pass)ok();else no(Error('Cannot open this audio. Previous track was kept.'));
               }
-              a.preload='metadata'；
+              a.preload='metadata';
               a.onloadedmetadata=()=>done(Number.isFinite(a.duration)&&a.duration>0);
               a.onerror=()=>done(false);a.src=src;
             });
