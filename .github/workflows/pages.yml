@@ -29,7 +29,10 @@ jobs:
         with:
           node-version: '22'
       - name: Build and validate WordReader
-        run: python prepare.py
+        run: |
+          python -m zipfile -e wordreader.zip _wr_source
+          python _wr_source/prepare.py _site
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
         with:
