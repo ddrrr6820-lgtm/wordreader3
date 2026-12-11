@@ -1,0 +1,198 @@
+name: Build WordReader RC62 ZIP
+on:
+  push:
+    branches: [rc62-zip]
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Patch RC61 and build ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m zipfile -e wordreader.zip source
+          cd source
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+
+          if json.loads(Path('version.json').read_text())['version'] != 'rc61-b7f10c8b6c04':
+              raise SystemExit('Expected the RC61 ZIP from this conversation (rc61-b7f10c8b6c04).')
+
+          def edit(file, old, new):
+              p = Path(file)
+              s = p.read_text(encoding='utf-8')
+              if s.count(old) != 1:
+                  raise SystemExit(f'{file}: expected exactly one match for {old!r}')
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+
+          def js(old, new):
+              edit('rc45.js', old, new)
+
+          edit('prepare.py', "version='rc61-'+hash_[:12]", "version='rc62-'+hash_[:12]")
+          edit('index.html', '<title>WordReader 3.0 · RC61 · Local Listening</title>',
+               '<title>WordReader 3.0 · RC62 · Chapter Listening</title>')
+
+          # Keep chapter tracks separate from the existing whole-book track.
+          js('audioView.append(info,media,speedLabel', r"""
+          const scope=select([['','Whole book']]);
+          const back10=btn('−10 seconds',()=>{
+            if(ready&&Number.isFinite(media.currentTime)){
+              media.currentTime=Math.max(0,media.currentTime-10);
+              savePos();
+            }
+          });
+          back10.hidden=true;back10.disabled=true;back10.style.minHeight='44px';
+          let chapters=[],slots=new Map();
+          const slotKey=(p,t)=>JSON.stringify([p,t]);
+          function addSlot(page,title){
+            const key=slotKey(page,title);
+            if(!slots.has(key)){
+              slots.set(key,{page,title});
+              scope.add(new Option(title+' · p. '+(page+1),key));
+            }
+          }
+          function attached(list,key){
+            return list.find(a=>slotKey(a.page,a.title)===key);
+          }
+          scope.onchange=()=>{if(loaded&&!busy)display(scope.value?attached(chapters,scope.value):whole);};
+          let whole=null;
+          audioView.append(label('Track',scope),info,media,back10,speedLabel""")
+          js('for(const e of [\'pause\',\'seeked\',\'ended\'])media.addEventListener(e,savePos);', r"""
+          for(const e of ['pause','seeked','ended'])media.addEventListener(e,savePos);
+          let lastTick=0;
+          media.addEventListener('timeupdate',()=>{
+            if(Date.now()-lastTick>=2000){lastTick=Date.now();savePos();}
+          });
+          document.addEventListener('visibilitychange',()=>{if(document.hidden)savePos();});
+          """)
+          js('media.hidden=speedLabel.hidden=remove.hidden=!track;',
+             'media.hidden=speedLabel.hidden=remove.hidden=back10.hidden=!track;back10.disabled=true;')
+          js('media.playbackRate=Number(speed.value);ready=true;',
+             'media.playbackRate=Number(speed.value);ready=true;back10.disabled=false;')
+          js('function controlsAudio(){pick.disabled=busy||!loaded;remove.disabled=busy||!loaded||!track;}',
+             'function controlsAudio(){scope.disabled=pick.disabled=busy||!loaded;remove.disabled=busy||!loaded||!track;}')
+          js('const id=audioBook=book.id,g=++epoch;', r"""
+            const owner=book,at=index,id=audioBook=book.id,g=++epoch;
+            whole=null;chapters=[];slots=new Map();
+            scope.replaceChildren(new Option('Whole book',''));
+            addSlot(at,'Page '+(at+1));
+          """)
+          js('loaded=true;display(row.rc61Audio);', r"""
+              whole=row.rc61Audio;chapters=row.rc62Audio||[];
+              for(const a of chapters)addSlot(a.page,a.title);
+              loaded=true;display(whole);
+              if(typeof wr59GetContents==='function'){
+                wr59GetContents(owner,{alive:()=>g===epoch&&book?.id===id})
+                  .then(({rows})=>{
+                    if(g===epoch&&book?.id===id)for(const r of rows)addSlot(r.page,r.title);
+                  }).catch(()=>{});
+              }
+          """)
+          js('const id=audioBook,g=epoch,old=track;',
+             'const id=audioBook,g=epoch,old=track,key=scope.value,slot=slots.get(key);')
+          js('let next,changed=false;', 'let next,changed=false,failure="",written;')
+          js('if(g!==epoch||!r.result||r.result.rc61Audio?.id!==old?.id)return;\n        if(next)r.result.rc61Audio=next;else delete r.result.rc61Audio;\n        s.put(r.result);changed=true;', r"""
+                  const row=r.result;
+                  if(g!==epoch||!row)return;
+                  const list=row.rc62Audio||[];
+                  if((slot?attached(list,key):row.rc61Audio)?.id!==old?.id)return;
+                  if(slot){
+                    written=list.filter(a=>slotKey(a.page,a.title)!==key);
+                    if(next)written.push({...next,...slot});
+                    if(written.length>64||written.reduce((sum,a)=>sum+a.blob.size,0)>300*1048576){
+                      failure='Chapter audio limit: 64 tracks or 300 MiB per book.';return;
+                    }
+                    if(written.length)row.rc62Audio=written;else delete row.rc62Audio;
+                  }else if(next)row.rc61Audio=next;
+                  else delete row.rc61Audio;
+                  s.put(row);changed=true;""")
+          js("if(!changed)throw Error('Audio changed in another tab. Reopen Audio file.');\n    display(next);",
+             "if(!changed)throw Error(failure||'Audio changed in another tab. Reopen Audio file.');\n    if(slot)chapters=written;else whole=next;\n    display(next);")
+
+          # Save an exact sentence anchor; never guess if it has changed.
+          js('function openSpeech(hint=null)', r"""
+          const continueAloud=btn('Continue aloud',()=>{
+            const saved=speechPosition();
+            if(!saved||active||loading)return;
+            closeAudio();
+            if(index!==saved.page){
+              internal=true;
+              try{if(!window.wrContinuousJump?.(saved.page)){index=saved.page;render();}}
+              finally{internal=false;}
+            }
+            if(index===saved.page){panel.hidden=false;start({...saved,book:book.id,checkpoint:true});}
+            else status.textContent='Could not open the saved page.';
+          });
+          continueAloud.hidden=true;actions.append(continueAloud);
+          function speechPosition(){
+            if(!book)return null;
+            try{
+              const p=JSON.parse(setting('wr62-speech:'+book.id));
+              return p&&Number.isInteger(p.page)&&p.page>=0&&p.page<book.pages.length&&
+                Number.isInteger(p.offset)&&p.offset>=0&&typeof p.text==='string'&&
+                p.text.length>0&&p.text.length<=350?p:null;
+            }catch{return null;}
+          }
+          function updateContinue(){
+            continueAloud.hidden=!speechPosition();
+            continueAloud.disabled=active||loading||!speech||!Utterance;
+          }
+          function openSpeech(hint=null)""")
+          js('panel.hidden=false;startHint=hint;', 'panel.hidden=false;updateContinue();startHint=hint;')
+          js("play.textContent='Play';status.textContent=msg;}",
+             "play.textContent='Play';status.textContent=msg;updateContinue();}")
+          js("loading=true;status.textContent='Preparing page…';", "loading=true;updateContinue();status.textContent='Preparing page…';")
+          js('pos=hint?items.findIndex', 'pos=hint?.checkpoint?items.findIndex(s=>s.start===hint.offset&&s.text===hint.text):hint?items.findIndex')
+          js("stopSpeech('Selected text could not be matched. Play from the page start instead.');",
+             "stopSpeech(hint?.checkpoint?'Saved sentence not found in this view. Try the previous reading mode, or press Play.':'Selected text could not be matched. Play from the page start instead.');")
+          js('showPosition();mark(s);const u=', r"""
+          remember('wr62-speech:'+sourceId,JSON.stringify({page:sourcePage,offset:s.start,text:s.text}));
+          updateContinue();showPosition();mark(s);const u=""")
+          js("stopSpeech('End of reading');progress.value=1;",
+             "if(index===book.pages.length-1)remember('wr62-speech:'+sourceId,'null');stopSpeech('End of reading');progress.value=1;")
+
+          # Backup v2 already serializes Blobs. Validate new tracks on restore.
+          edit('backup.js', "      if(record.pages.length>100000)", r"""
+                if(record.rc62Audio!==undefined){
+                  const list=record.rc62Audio,seen=new Set();
+                  const mime={mp3:'audio/mpeg',m4a:'audio/mp4',wav:'audio/wav',ogg:'audio/ogg'};
+                  if(!Array.isArray(list)||list.length>64||!list.every(a=>{
+                    const ext=typeof a?.name==='string'&&/\.(mp3|m4a|wav|ogg)$/i.exec(a.name);
+                    if(!ext||a.name.length>255||typeof a.id!=='string'||!/^[a-f0-9-]{36}$/i.test(a.id)||
+                       typeof a.title!=='string'||!a.title.trim()||a.title.length>240||
+                       !Number.isInteger(a.page)||a.page<0||a.page>=record.pages.length||
+                       !(a.blob instanceof Blob)||a.blob.type!==mime[ext[1].toLowerCase()]||
+                       !a.blob.size||a.blob.size>100*1048576)return false;
+                    const key=JSON.stringify([a.page,a.title]);
+                    if(seen.has(key))return false;seen.add(key);return true;
+                  })||list.reduce((sum,a)=>sum+a.blob.size,0)>300*1048576)
+                    throw Error('Invalid chapter audio tracks.');
+                }
+                if(record.pages.length>100000)""")
+          PY
+          python3 prepare.py .
+          for test in tests/*.test.cjs; do node "$test"; done
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          with ZipFile('../wordreader-RC62.zip','w',ZIP_DEFLATED) as z:
+              for p in sorted(Path('.').rglob('*')):
+                  if p.is_file():
+                      z.write(p,p.as_posix())
+          PY
+      - name: Upload RC62 ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: wordreader-RC62.zip
+          archive: false
+          if-no-files-found: error
