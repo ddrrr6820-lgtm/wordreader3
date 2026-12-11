@@ -87,4 +87,117 @@ jobs:
           for(const n of [...panel.children])if(n!==head)readView.append(n);
           const media=el('audio'),pick=el('input'),info=el('p');
           media.controls=true;media.preload='metadata';media.style.width='100%';
-          pick.type='file';pick.accept='.mp3
+                    pick.type='file';pick.accept='.mp3,.m4a,.wav,.ogg';
+          const speed=select([['0.75','0.75×'],['1','1×'],['1.25','1.25×'],['1.5','1.5×'],['2','2×']]);
+          speed.value='1';speed.onchange=()=>media.playbackRate=Number(speed.value);
+          const speedLabel=label('Speed',speed),remove=btn('Remove audio',()=>writeAudio(null));
+          tabs.append(btn('Read aloud',closeAudio),btn('Audio file',openAudio));
+          audioView.append(info,media,speedLabel,label('Add or replace audio',pick),remove);
+          panel.append(tabs,readView,audioView);audioView.hidden=true;
+          let audioBook='',track=null,url='',epoch=0,busy=false,loaded=false,ready=false;
+          function savePos(){
+            if(track&&ready&&Number.isFinite(media.currentTime))
+              remember('wr61-pos:'+track.id,String(media.ended?0:media.currentTime));
+          }
+          for(const e of ['pause','seeked','ended'])media.addEventListener(e,savePos);
+          function display(next){
+            savePos();ready=false;media.onloadedmetadata=media.onerror=null;
+            media.pause();media.removeAttribute('src');media.load();
+            if(url)URL.revokeObjectURL(url);url='';
+            track=next?.blob instanceof Blob?next:null;
+            media.hidden=speedLabel.hidden=remove.hidden=!track;
+            info.textContent=track?.name||'No audio attached. Files stay on this device.';
+            if(!track)return;
+            media.onloadedmetadata=()=>{
+              const t=Number(setting('wr61-pos:'+track.id));
+              if(t>0&&t<media.duration)media.currentTime=t;
+              media.playbackRate=Number(speed.value);ready=true;
+            };
+            media.onerror=()=>info.textContent='This browser could not play this file.';
+            url=URL.createObjectURL(track.blob);media.src=url;
+          }
+          function controlsAudio(){pick.disabled=busy||!loaded;remove.disabled=busy||!loaded||!track;}
+          function closeAudio(){
+            if(!audioBook)return;
+            ++epoch;audioBook='';loaded=false;display(null);
+            audioView.hidden=true;readView.hidden=false;controlsAudio();
+          }
+          async function openAudio(){
+            if(!book||(audioBook===book.id&&loaded))return;
+            stopSpeech();closeAudio();
+            const id=audioBook=book.id,g=++epoch;
+            readView.hidden=true;audioView.hidden=false;
+            info.textContent='Loading audio…';controlsAudio();
+            try{
+              const row=await op('readonly',s=>s.get(id));
+              if(g!==epoch)return;
+              if(!row)throw Error('Book unavailable.');
+              loaded=true;display(row.rc61Audio);
+            }catch(e){if(g===epoch)info.textContent=e.message;}
+            finally{controlsAudio();}
+          }
+          function probe(blob){
+            return new Promise((ok,no)=>{
+              const a=new Audio(),src=URL.createObjectURL(blob);
+              const timer=setTimeout(()=>done(false),12000);
+              function done(pass){
+                clearTimeout(timer);a.onloadedmetadata=a.onerror=null;
+                a.removeAttribute('src');a.load();URL.revokeObjectURL(src);
+                if(pass)ok();else no(Error('Cannot open this audio. Previous track was kept.'));
+              }
+              a.preload='metadata'；
+              a.onloadedmetadata=()=>done(Number.isFinite(a.duration)&&a.duration>0);
+              a.onerror=()=>done(false);a.src=src;
+            });
+          }
+          async function writeAudio(file){
+            if(!loaded||busy||(!file&&!track))return;
+            const id=audioBook,g=epoch,old=track;
+            if(old&&!confirm(file?'Replace this audio track?':'Remove this audio track?'))return;
+            busy=true;controlsAudio();
+            try{
+              let next,changed=false;
+              if(file){
+                const m=/\.(mp3|m4a|wav|ogg)$/i.exec(file.name);
+                if(!m||!file.size||file.size>100*1048576||file.name.length>255)
+                  throw Error('Choose MP3, M4A, WAV or OGG up to 100 MiB.');
+                const mime={mp3:'audio/mpeg',m4a:'audio/mp4',wav:'audio/wav',ogg:'audio/ogg'};
+                next={id:crypto.randomUUID(),name:file.name,blob:file.slice(0,file.size,mime[m[1].toLowerCase()])};
+                info.textContent='Checking audio…';await probe(next.blob);
+              }
+              if(g!==epoch)return;
+              await window.wrWithBookWrite(id,()=>op('readwrite',s=>{
+                const r=s.get(id);
+                r.onsuccess=()=>{
+                  if(g!==epoch||!r.result||r.result.rc61Audio?.id!==old?.id)return;
+                  if(next)r.result.rc61Audio=next;else delete r.result.rc61Audio;
+                  s.put(r.result);changed=true;
+                };
+                return r;
+              }));
+              if(g!==epoch)return;
+              if(!changed)throw Error('Audio changed in another tab. Reopen Audio file.');
+              display(next);
+              if(old)try{localStorage.removeItem('wr61-pos:'+old.id);}catch{}
+            }catch(e){if(g===epoch)info.textContent=e.message;}
+            finally{busy=false;controlsAudio();}
+          }
+          pick.onchange=()=>{const f=pick.files?.[0];pick.value='';if(f)writeAudio(f);};
+          window.addEventListener('pagehide',()=>window.wr45StopSpeech());
+          // A separate detail dialog:""")
+          subprocess.run([sys.executable,'prepare.py','.'],cwd=root,check=True)
+          for test in sorted((root/'tests').glob('*.test.cjs')):
+              subprocess.run(['node',str(test.relative_to(root))],cwd=root,check=True)
+          with zipfile.ZipFile('wordreader-RC61-local-listening.zip','w',zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(root.rglob('*')):
+                  if p.is_file():
+                      z.write(p,p.relative_to(root).as_posix())
+          PY
+      - name: Upload RC61 ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: wordreader-RC61-local-listening.zip
+          archive: false
+          if-no-files-found: error
+
+
