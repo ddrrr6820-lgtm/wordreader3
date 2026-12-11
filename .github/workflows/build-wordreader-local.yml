@@ -1,0 +1,95 @@
+name: Build WordReader RC61 ZIP
+on:
+  push:
+    branches: [rc61-zip]
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Patch, validate and package RC60
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir package
+          git archive HEAD | tar -xf - -C package
+          cd package
+          rm .github/workflows/build-wordreader-local.yml
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+
+          if not json.loads(Path('version.json').read_text())['version'].startswith('rc60-'):
+              raise SystemExit('This workflow requires the original RC60 source at the repository root.')
+
+          def change(file, old, new):
+              p = Path(file)
+              s = p.read_text(encoding='utf-8')
+              if s.count(old) != 1:
+                  raise SystemExit(f'{file}: expected one match for {old[:90]!r}')
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+
+          change('prepare.py', "version='rc60-'+hash_[:12]", "version='rc61-'+hash_[:12]")
+          change('index.html', '<title>WordReader 3.0 · RC60 · Stability Release</title>',
+                 '<title>WordReader 3.0 · RC61 · Local Listening</title>')
+          change('backup.js', "    if(name==='books') {\n      if(record.pages", r"""    if(name==='books' && record.rc61Audio!==undefined){
+                const a=record.rc61Audio;
+                if(!a||typeof a.id!=='string'||!/^[a-f0-9-]{36}$/i.test(a.id)||
+                   typeof a.name!=='string'||a.name.length>255||!/\.(mp3|m4a|wav|ogg)$/i.test(a.name)||
+                   !(a.blob instanceof Blob)||!/^audio\/(mpeg|mp4|wav|ogg)$/.test(a.blob.type)||
+                   a.blob.size<1||a.blob.size>100*1048576)throw Error('Invalid attached audio.');
+              }
+              if(name==='books') {
+                if(record.pages""")
+          change('rc45.js', "const old=voice.value;voices=speech.getVoices();",
+                 "const old=readSetting('wr61-voice')??voice.value;voices=speech.getVoices();")
+          change('rc45.js', "u.rate=Number(rate.value);u.onend=",
+                 "setProsody(u,s.text);u.onend=")
+          change('rc45.js', "async function start(hint){if(!speech",
+                 "async function start(hint){showRead();if(!speech")
+          change('rc45.js', "const close=btn('Close',()=>{stopSpeech();panel.hidden=true;});",
+                 "const close=btn('Close',()=>window.wr45StopSpeech());")
+          change('rc45.js', "window.wr45StopSpeech=()=>{stopSpeech();panel.hidden=true;};window.wr45BeforeRender=()=>{if(!internal){stopSpeech();panel.hidden=true;}};",
+                 "window.wr45StopSpeech=()=>{stopSpeech();showRead();panel.hidden=true;};window.wr45BeforeRender=()=>{if(!internal&&(!audioBook||audioBook!==book?.id))window.wr45StopSpeech();};")
+          change('rc45.js', "function openSpeech(hint=null){if(!book)return;panel.hidden=false;",
+                 "function openSpeech(hint=null){if(!book)return;if(!active&&!loading&&!utter&&!audioBook)refreshVoices();panel.hidden=false;")
+          change('rc45.js', "// A separate detail dialog:", r"""
+          function readSetting(key){try{return localStorage.getItem(key);}catch{return null;}}
+          function saveSetting(key,value){try{localStorage.setItem(key,value);}catch{}}
+          const style=select([['natural','Natural'],['story','Storyteller'],['dialogue','Dialogue']]);
+          style.value=readSetting('wr61-style')||'natural';
+          if(!style.value)style.value='natural';
+          style.onchange=()=>{saveSetting('wr61-style',style.value);changePlayback();};
+          voice.addEventListener('change',()=>saveSetting('wr61-voice',voice.value));
+          function setProsody(u,text){
+            u.rate=Number(rate.value);u.pitch=1;
+            const last=text.trim().replace(/["'”’»）)\]]+$/u,'').slice(-1);
+            if(style.value==='story'){u.rate*=.92;u.pitch=.97;}
+            if(style.value==='dialogue'){
+              if(/[?？]/u.test(last)){u.rate*=.96;u.pitch=1.12;}
+              else if(/[!！]/u.test(last)){u.rate*=1.04;u.pitch=1.14;}
+              else if(text.length>75)u.rate*=.96;
+            }
+          }
+          controls.append(label('Style',style),btn('Preview voice',()=>{
+            if(!speech||!Utterance){status.textContent='System speech is unavailable.';return;}
+            stopSpeech();refreshVoices();
+            const v=voices.find(v=>v.voiceURI===voice.value),lang=String(v?.lang||book?.language||'en');
+            const text=/^zh(?:-|$)/i.test(lang)?'她轻声问，你也听见了吗？房间突然安静下来。':'She turned. Did you hear that? For a moment, the room went quiet.';
+            const u=new Utterance(text);utter=u;if(v)u.voice=v;
+            if(/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(lang))u.lang=lang;
+            setProsody(u,text);status.textContent='Playing voice preview…';
+            u.onend=()=>{if(utter===u){utter=null;status.textContent='Voice preview complete.';}};
+            u.onerror=e=>{if(utter===u)stopSpeech('Voice preview failed: '+(e.error||'unknown error'));};
+            try{speech.speak(u);}catch(e){stopSpeech(e.message);}
+          }));
+
+          const modes=el('div
